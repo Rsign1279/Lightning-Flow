@@ -124,6 +124,7 @@ class History:
     def __init__(self,path,enabled=False):
         self.path=Path(path)
         self.rows=[]
+        self.pending={}
         self.connection=None
         self.error=''
         try: self.configure(enabled)
@@ -134,6 +135,7 @@ class History:
 
     def configure(self,enabled):
         if not enabled:
+            self.pending.clear()
             if self.connection: self.connection.close()
             self.connection=None
             return
@@ -164,30 +166,45 @@ class History:
         self.connection.commit()
         if migrations:self.connection.execute('VACUUM')
 
-    def add(self,row):
+    def add(self,row,defer=False):
+        """Update the in-memory log immediately. With defer=True the encrypted
+        write waits for flush(), so the UI can paint the transcript first."""
         row=dict(row)
         row.setdefault('id',uuid.uuid4().hex)
         row.setdefault('created',datetime.now().astimezone().isoformat(timespec='seconds'))
         self.rows=[item for item in self.rows if item['id']!=row['id']]
         self.rows.insert(0,row)
         self.rows=self.rows[:200]
+        # A later write of the same id always supersedes an older pending one.
+        self.pending.pop(row['id'],None)
         if self.connection:
-            try:
-                self.connection.execute('INSERT OR REPLACE INTO transcripts VALUES (?,?)',(row['id'],storage.dumps(row)))
-                self.connection.execute('DELETE FROM transcripts WHERE rowid NOT IN (SELECT rowid FROM transcripts ORDER BY rowid DESC LIMIT 200)')
-                self.connection.commit()
-            except (sqlite3.Error,OSError,ValueError):
-                self.connection.close(); self.connection=None
-                self.error='History could not be saved. The transcript is kept in this session.'
+            if defer: self.pending[row['id']]=row
+            else: self._write([row])
         return row
 
+    def flush(self):
+        rows=list(self.pending.values()); self.pending.clear()
+        if rows and self.connection: self._write(rows)
+
+    def _write(self,rows):
+        try:
+            for row in rows:
+                self.connection.execute('INSERT OR REPLACE INTO transcripts VALUES (?,?)',(row['id'],storage.dumps(row)))
+            self.connection.execute('DELETE FROM transcripts WHERE rowid NOT IN (SELECT rowid FROM transcripts ORDER BY rowid DESC LIMIT 200)')
+            self.connection.commit()
+        except (sqlite3.Error,OSError,ValueError):
+            self.connection.close(); self.connection=None
+            self.error='History could not be saved. The transcript is kept in this session.'
+
     def delete(self,ident):
+        self.pending.pop(ident,None)
         self.rows=[row for row in self.rows if row['id']!=ident]
         if self.connection:
             self.connection.execute('DELETE FROM transcripts WHERE id=?',(ident,))
             self.connection.commit()
 
     def clear(self):
+        self.pending.clear()
         self.rows.clear()
         connection=self.connection or (sqlite3.connect(self.path) if self.path.exists() else None)
         if connection:
@@ -200,6 +217,7 @@ class History:
                 if connection is not self.connection: connection.close()
 
     def close(self):
+        self.flush()
         if self.connection: self.connection.close()
         self.connection=None
 

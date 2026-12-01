@@ -278,7 +278,7 @@ def build_backend(settings_path,models):
             if getattr(session,'destination','external')=='scratchpad' and not session.cancelled and not session.error and not session.capture_warning:
                 session.delivered=source.delivered=True
                 session.metrics={'provider':'CUDA / CTranslate2','decode_ms':session.decode_ms,
-                    'audio_seconds':seconds,'stop_to_input_ms':(time.perf_counter()-session.stopped)*1000,
+                    'audio_seconds':seconds,'stop_to_input_ms':(time.perf_counter()-getattr(session,'stop_started',session.stopped))*1000,
                     'delivery_method':'In-app scratchpad'}
                 source.raw.clear()
             else:

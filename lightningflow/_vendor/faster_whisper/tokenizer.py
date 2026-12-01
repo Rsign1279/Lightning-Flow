@@ -6,6 +6,9 @@ from typing import List, Optional, Tuple
 import tokenizers
 
 
+_NON_SPEECH = {}
+
+
 class Tokenizer:
     """Simple wrapper around a tokenizers.Tokenizer."""
 
@@ -113,6 +116,19 @@ class Tokenizer:
 
     @cached_property
     def non_speech_tokens(self) -> Tuple[int]:
+        # LightningFlow: a new Tokenizer wrapper is built for every decode, but
+        # this set depends only on the shared tokenizers.Tokenizer. Reuse it
+        # instead of re-encoding ~80 symbols per final and preview decode.
+        cached = _NON_SPEECH.get(id(self.tokenizer))
+        if cached is not None and cached[0] is self.tokenizer:
+            return cached[1]
+        result = self._non_speech_tokens()
+        if len(_NON_SPEECH) >= 8:
+            _NON_SPEECH.clear()
+        _NON_SPEECH[id(self.tokenizer)] = (self.tokenizer, result)
+        return result
+
+    def _non_speech_tokens(self) -> Tuple[int]:
         """
         Returns the list of tokens to suppress in order to avoid any speaker tags or non-speech
         annotations, to prevent sampling texts that are not actually spoken in the audio, e.g.
