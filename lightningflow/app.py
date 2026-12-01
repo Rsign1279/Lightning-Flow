@@ -37,15 +37,28 @@ class Session:
     capture_warning: str = ''
     ready_for_delivery: bool = False
 
+class SignalQueue(queue.Queue):
+    """Queue that wakes the inference thread on every successful put."""
+    def __init__(self, maxsize, signal):
+        super().__init__(maxsize)
+        self.signal = signal
+
+    def _put(self, item):
+        super()._put(item)
+        self.signal.set()
+
 class Dictation:
     def __init__(self, args):
         self.args = args
         # Three queued smart gestures can each issue start/pause/resume/stop
         # before the capture thread next runs. Keep that burst bounded and safe.
         self.commands = queue.Queue(maxsize=32)
-        self.jobs = queue.Queue(maxsize=32)
+        # Final jobs and previews both wake the inference thread immediately,
+        # so a preview no longer waits out a 20-ms empty-queue poll.
+        self.work = threading.Event()
+        self.jobs = SignalQueue(32, self.work)
         self.events = queue.Queue()
-        self.previews = queue.Queue(maxsize=1)
+        self.previews = SignalQueue(1, self.work)
         self.quit = threading.Event()
         self.bindings = {1:args.toggle_vk, 2:args.cancel_vk, 3:args.retry_vk, 4:args.quit_vk, 5:args.save_vk}
         if len(set(self.bindings.values())) != len(self.bindings):
@@ -115,11 +128,16 @@ class Dictation:
         while not self.quit.is_set():
             if getattr(engine,'failed',False) and not self.gpu_error:
                 self.latch_gpu_fault(self.active,'The isolated CUDA process exited unexpectedly')
+            # Clear before checking: a put after this point re-sets the event,
+            # so no request can be missed. The timeout keeps the fault check above.
+            self.work.clear()
             try:
-                kind, session, chunk = self.jobs.get(timeout=.02)
+                kind, session, chunk = self.jobs.get_nowait()
             except queue.Empty:
                 try:session,epoch,samples=self.previews.get_nowait()
-                except queue.Empty:continue
+                except queue.Empty:
+                    self.work.wait(.02)
+                    continue
                 # A real decode/finalization always takes priority over previews.
                 if self.gpu_error or not self.jobs.empty() or session.cancelled or session.error or session.stopped or session.capture_until or epoch!=session.preview_epoch:continue
                 try:
@@ -458,7 +476,11 @@ class Dictation:
                         print(value, flush=True)
                 if running:
                     self.tick_delivery()
-                    time.sleep(.001 if getattr(getattr(self,'gesture',None),'state','') in ('armed','held','finishing') else .005)
+                    # Poll fast while a gesture is live or a stopped dictation is
+                    # awaiting its transcript, so delivery starts within ~1 ms.
+                    fast = (self.pending is not None or any(item.stopped for item in self.sessions)
+                            or getattr(getattr(self,'gesture',None),'state','') in ('armed','held','finishing'))
+                    time.sleep(.001 if fast else .005)
         except KeyboardInterrupt:
             return 0
         finally:
