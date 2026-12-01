@@ -208,7 +208,18 @@ def log(app):
     following.pack(side='right')
     previous=button(pager,'Previous',lambda:move(-1),width=85,height=30,border_width=0)
     previous.pack(side='right',padx=(0,6))
-    search.bind('<KeyRelease>',lambda _:render(reset=True))
+    def typed(_):
+        # Filter once typing pauses instead of re-rendering ten cards per key.
+        if state.get('search_job'):search.after_cancel(state['search_job'])
+        def run():
+            state['search_job']=None
+            if search.winfo_exists():render(reset=True)
+        state['search_job']=search.after(90,run)
+    search.bind('<KeyRelease>',typed)
+    def forget(event):
+        if event.widget is search and state.get('search_job'):
+            search.after_cancel(state['search_job']);state['search_job']=None
+    search.bind('<Destroy>',forget,add='+')
     app.refs.update(log_refresh=render,log_next=lambda:move(1),log_previous=lambda:move(-1),
                     log_search=search,log_state=state,log_widgets=pool)
     render()

@@ -277,149 +277,178 @@ class DesktopApp(ctk.CTk):
                 if action=='show': self.show_window()
                 elif action=='quit': self.quit_app()
             if self.closing: return
-        for _ in range(80):
+        # Level and preview events are superseded by the next one of the same
+        # kind. Keep only the newest of each consecutive run, then apply it
+        # before any other event so ordering with status changes is preserved.
+        latest={}
+        for _ in range(160):
             try: event=self.events.get_nowait()
             except queue.Empty: break
             kind=event.get('event')
             if event.get('process_pid') and self.engine and event['process_pid']!=self.engine.process.pid and not event.get('task_origin'):
                 continue
-            if kind=='status':
-                if event.get('task_origin'):
-                    if event.get('state')=='error':
-                        self.download_model=None; self.toast(event.get('message','Model task failed.'))
-                        if self.page=='models': self.navigate('models')
-                    continue
-                self.engine_state=event['state']; self.status_message=event.get('message','')
-                if event.get('gesture'): self.overlay.set_gesture(event['gesture'])
-                if self.engine_state=='starting':
-                    self.seconds=0; self.level=0
-                    if 'timer' in self.refs: self.refs['timer'].configure(text='00:00')
-                if self.engine_state=='error': self.toast(self.status_message)
-                if event.get('detail'): self.diagnostics=(self.diagnostics+[event['detail']])[-20:]
+            if kind in self.COALESCED:
+                latest[kind]=event; continue
+            if latest:
+                for pending in latest.values(): self.handle_event(pending)
+                latest.clear()
+            self.handle_event(event)
+        for pending in latest.values(): self.handle_event(pending)
+
+    COALESCED=('level','partial','mic_level')
+
+    def handle_event(self,event):
+        kind=event.get('event')
+        if kind=='status':
+            if event.get('task_origin'):
+                if event.get('state')=='error':
+                    self.download_model=None; self.toast(event.get('message','Model task failed.'))
+                    if self.page=='models': self.navigate('models')
+                return
+            self.engine_state=event['state']; self.status_message=event.get('message','')
+            if event.get('gesture'): self.overlay.set_gesture(event['gesture'])
+            if self.engine_state=='starting':
+                self.seconds=0; self.level=0
+                if 'timer' in self.refs: reconfigure(self.refs['timer'],text='00:00')
+            if self.engine_state=='error': self.toast(self.status_message)
+            if event.get('detail'): self.diagnostics=(self.diagnostics+[event['detail']])[-20:]
+            self.refresh_status()
+        elif kind=='gesture':
+            self.overlay.set_gesture(event['state'])
+            self.refresh_status()
+        elif kind=='partial':
+            self.partial=event.get('text','')
+            if 'transcript' in self.refs:
+                self.set_text(self.refs['transcript'],self.partial or 'Listening…')
+                self.refs['transcript'].configure(text_color=TEXT)
+            if 'recovery' in self.refs:
+                self.refs['recovery'].configure(text='Live preview · may change' if event.get('provisional') else 'Stable transcript · finishing')
+        elif kind=='suggestion':
+            row=next((row for row in self.history.rows if row['id']==event['id']),None)
+            if row:
+                row=dict(row,cleanup_suggestion=event['text'])
+                self.history.add(row)
+                if self.last_result and self.last_result['id']==row['id']:self.last_result=row
+                self.toast('A local AI suggestion is available in the dictation log. Inserted text is unchanged.')
+        elif kind=='recovered':
+            for row in event['rows']:
+                existing=next((item for item in self.history.rows if item['id']==row['id']),None)
+                self.history.add(dict(existing or row,audio_available=True))
+                self.retained_audio_ids.add(row['id'])
+            if self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
+        elif kind=='recovery_removed':
+            for row in self.history.rows:
+                if row['id'] in event['ids']:row['audio_available']=False
+            self.retained_audio_ids.difference_update(event['ids'])
+        elif kind=='result':
+            self.last_result=event
+            if not event.get('recording_in_progress'):self.partial=''
+            count=len(event.get('text','').split())
+            self.session_words+=count-self.session_word_counts.get(event['id'],0)
+            self.session_word_counts[event['id']]=count
+            while len(self.session_word_counts)>200: self.session_word_counts.pop(next(iter(self.session_word_counts)))
+            self.history.add(event,defer=True)
+            self.schedule_history_flush()
+            if event.get('audio_available'): self.retained_audio_ids.add(event['id'])
+            else: self.retained_audio_ids.discard(event['id'])
+            if self.page=='dictation' and not event.get('recording_in_progress'): self.update_dashboard()
+            elif self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
+            elif self.page=='performance' and self.state()!='withdrawn':self.navigate(self.page)
+            if event.get('error'): self.toast('Transcript kept: '+event['error'])
+        elif kind=='level':
+            self.level=event.get('level',0); self.seconds=event.get('seconds',0)
+            recording=self.engine_state in ('starting','recording')
+            if 'wave' in self.refs: self.refs['wave'].set(self.level,recording)
+            if 'timer' in self.refs: reconfigure(self.refs['timer'],text=f'{int(self.seconds)//60:02d}:{int(self.seconds)%60:02d}')
+            self.overlay.wave.set(self.level,recording)
+        elif kind=='devices':
+            self.device_rows=event['devices']
+            if self.page=='microphone': self.navigate('microphone')
+        elif kind=='hardware':
+            self.hardware=event
+            if self.page=='performance': self.update_hardware_labels()
+        elif kind=='notice': self.toast(event['message'])
+        elif kind=='diagnostic': self.diagnostics=(self.diagnostics+[event['message']])[-20:]
+        elif kind=='mic_level':
+            if 'mic_wave' in self.refs: self.refs['mic_wave'].set(event['level'],self.mic_testing)
+        elif kind=='mic_test':
+            self.mic_testing=False
+            self.toast(event.get('message','Microphone test finished.')+(f" First audio: {event['first_frame_ms']} ms." if event.get('first_frame_ms') else ''))
+            if self.page=='microphone': self.navigate('microphone')
+        elif kind=='cancelled':
+            self.partial=''
+            if self.page=='dictation': self.update_dashboard()
+        elif kind=='local_models':
+            self.local_models=event.get('models',[])
+            self.toast(event.get('message','Local models connected.'))
+            if self.page=='writing': self.navigate('writing')
+        elif kind=='cleanup_test':
+            if 'cleanup_output' in self.refs: self.set_text(self.refs['cleanup_output'],event.get('text',''))
+            self.toast(event.get('message',''))
+        elif kind=='task_done':
+            self.download_model=None
+            self.toast(event.get('message','Task finished.'))
+            if self.page=='models': self.navigate('models')
+            if event.get('task')=='download' and event.get('model')==self.settings.model:
+                self.start_engine()
+        elif kind=='runtime_repaired':
+            self.repairing=False
+            self.engine_state='offline'
+            if event.get('ok'): self.start_engine(confirmed=True)
+            else:
+                self.engine_state='error'; self.status_message=event['message']
+                self.toast(self.status_message); self.refresh_status()
+        elif kind=='process_exit':
+            self.tasks=[task for task in self.tasks if task.process.pid!=event['pid']]
+            if self.engine and event['pid']==self.engine.process.pid and not self.restart_wait and not self.repairing:
+                if event.get('code'):
+                    from .state import interrupted_preview
+                    self.retained_audio_ids.clear()
+                    for saved in self.history.rows:saved['audio_available']=False
+                    row=interrupted_preview(self.partial,event['code'])
+                    if row:
+                        self.history.add(row);self.last_result=row;self.partial=''
+                    self.engine_state='error'
+                    self.status_message=f"Local engine exited unexpectedly (code {event['code']}). Check Performance diagnostics; restart the engine when ready."
+                    self.toast('Engine stopped. Any available preview was retained in the log; it may be incomplete.')
+                    if self.page=='dictation':self.update_dashboard()
+                    elif self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
+                if self.engine_state!='error':
+                    self.engine_state='offline'; self.status_message='The local engine is stopped.'
                 self.refresh_status()
-            elif kind=='gesture':
-                self.overlay.set_gesture(event['state'])
-                self.refresh_status()
-            elif kind=='partial':
-                self.partial=event.get('text','')
-                if 'transcript' in self.refs:
-                    self.set_text(self.refs['transcript'],self.partial or 'Listening…')
-                    self.refs['transcript'].configure(text_color=TEXT)
-                if 'recovery' in self.refs:
-                    self.refs['recovery'].configure(text='Live preview · may change' if event.get('provisional') else 'Stable transcript · finishing')
-            elif kind=='suggestion':
-                row=next((row for row in self.history.rows if row['id']==event['id']),None)
-                if row:
-                    row=dict(row,cleanup_suggestion=event['text'])
-                    self.history.add(row)
-                    if self.last_result and self.last_result['id']==row['id']:self.last_result=row
-                    self.toast('A local AI suggestion is available in the dictation log. Inserted text is unchanged.')
-            elif kind=='recovered':
-                for row in event['rows']:
-                    existing=next((item for item in self.history.rows if item['id']==row['id']),None)
-                    self.history.add(dict(existing or row,audio_available=True))
-                    self.retained_audio_ids.add(row['id'])
-                if self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
-            elif kind=='recovery_removed':
-                for row in self.history.rows:
-                    if row['id'] in event['ids']:row['audio_available']=False
-                self.retained_audio_ids.difference_update(event['ids'])
-            elif kind=='result':
-                self.last_result=event
-                if not event.get('recording_in_progress'):self.partial=''
-                count=len(event.get('text','').split())
-                self.session_words+=count-self.session_word_counts.get(event['id'],0)
-                self.session_word_counts[event['id']]=count
-                while len(self.session_word_counts)>200: self.session_word_counts.pop(next(iter(self.session_word_counts)))
-                self.history.add(event)
-                if event.get('audio_available'): self.retained_audio_ids.add(event['id'])
-                else: self.retained_audio_ids.discard(event['id'])
-                if self.history.error: self.toast(self.history.error)
-                if self.page=='dictation' and not event.get('recording_in_progress'): self.update_dashboard()
-                elif self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
-                elif self.page=='performance' and self.state()!='withdrawn':self.navigate(self.page)
-                if event.get('error'): self.toast('Transcript kept: '+event['error'])
-            elif kind=='level':
-                self.level=event.get('level',0); self.seconds=event.get('seconds',0)
-                recording=self.engine_state in ('starting','recording')
-                if 'wave' in self.refs: self.refs['wave'].set(self.level,recording)
-                if 'timer' in self.refs: self.refs['timer'].configure(text=f'{int(self.seconds)//60:02d}:{int(self.seconds)%60:02d}')
-                self.overlay.wave.set(self.level,recording)
-            elif kind=='devices':
-                self.device_rows=event['devices']
-                if self.page=='microphone': self.navigate('microphone')
-            elif kind=='hardware':
-                self.hardware=event
-                if self.page=='performance': self.update_hardware_labels()
-            elif kind=='notice': self.toast(event['message'])
-            elif kind=='diagnostic': self.diagnostics=(self.diagnostics+[event['message']])[-20:]
-            elif kind=='mic_level':
-                if 'mic_wave' in self.refs: self.refs['mic_wave'].set(event['level'],self.mic_testing)
-            elif kind=='mic_test':
-                self.mic_testing=False
-                self.toast(event.get('message','Microphone test finished.')+(f" First audio: {event['first_frame_ms']} ms." if event.get('first_frame_ms') else ''))
-                if self.page=='microphone': self.navigate('microphone')
-            elif kind=='cancelled':
-                self.partial=''
-                if self.page=='dictation': self.update_dashboard()
-            elif kind=='local_models':
-                self.local_models=event.get('models',[])
-                self.toast(event.get('message','Local models connected.'))
-                if self.page=='writing': self.navigate('writing')
-            elif kind=='cleanup_test':
-                if 'cleanup_output' in self.refs: self.set_text(self.refs['cleanup_output'],event.get('text',''))
-                self.toast(event.get('message',''))
-            elif kind=='task_done':
-                self.download_model=None
-                self.toast(event.get('message','Task finished.'))
-                if self.page=='models': self.navigate('models')
-                if event.get('task')=='download' and event.get('model')==self.settings.model:
-                    self.start_engine()
-            elif kind=='runtime_repaired':
-                self.repairing=False
-                self.engine_state='offline'
-                if event.get('ok'): self.start_engine(confirmed=True)
-                else:
-                    self.engine_state='error'; self.status_message=event['message']
-                    self.toast(self.status_message); self.refresh_status()
-            elif kind=='process_exit':
-                self.tasks=[task for task in self.tasks if task.process.pid!=event['pid']]
-                if self.engine and event['pid']==self.engine.process.pid and not self.restart_wait and not self.repairing:
-                    if event.get('code'):
-                        from .state import interrupted_preview
-                        self.retained_audio_ids.clear()
-                        for saved in self.history.rows:saved['audio_available']=False
-                        row=interrupted_preview(self.partial,event['code'])
-                        if row:
-                            self.history.add(row);self.last_result=row;self.partial=''
-                        self.engine_state='error'
-                        self.status_message=f"Local engine exited unexpectedly (code {event['code']}). Check Performance diagnostics; restart the engine when ready."
-                        self.toast('Engine stopped. Any available preview was retained in the log; it may be incomplete.')
-                        if self.page=='dictation':self.update_dashboard()
-                        elif self.page=='history' and 'log_refresh' in self.refs:self.refs['log_refresh']()
-                    if self.engine_state!='error':
-                        self.engine_state='offline'; self.status_message='The local engine is stopped.'
-                    self.refresh_status()
+
+    def schedule_history_flush(self):
+        # Encrypting and fsyncing the row on the Tk thread delayed the first
+        # paint of every finished transcript. Idle callbacks queued after the
+        # widget updates run after Tk's own redraw handlers.
+        if getattr(self,'_history_flush',False): return
+        self._history_flush=True
+        def flush():
+            self._history_flush=False
+            self.history.flush()
+            if self.history.error: self.toast(self.history.error)
+        self.after_idle(flush)
 
     def refresh_status(self):
         active=self.engine_state in BUSY
         caption={'ready':'Ready to dictate','offline':'Engine stopped','loading':'Loading GPU model','error':'Needs attention',
                  'starting':'Opening microphone','recording':'Recording','paused':'Microphone paused','processing':'Transcribing','enhancing':'Local cleanup'}.get(self.engine_state,self.engine_state)
         if self.mic_testing: caption='Testing microphone'
-        self.status_badge.configure(text=caption,text_color=SUCCESS if self.engine_state=='ready' else ERROR if self.engine_state=='error' else ACCENT)
-        self.side_status.configure(text='Microphone is on' if self.mic_testing or self.engine_state in ('recording','starting') else 'Microphone is off')
-        if self.tray: self.tray.update(caption)
+        reconfigure(self.status_badge,text=caption,text_color=SUCCESS if self.engine_state=='ready' else ERROR if self.engine_state=='error' else ACCENT)
+        reconfigure(self.side_status,text='Microphone is on' if self.mic_testing or self.engine_state in ('recording','starting') else 'Microphone is off')
+        if self.tray and getattr(self,'_tray_caption',None)!=caption:
+            self.tray.update(caption); self._tray_caption=caption
         if self.settings.overlay and active: self.overlay.show_state(self.engine_state,self.shortcut())
         else: self.overlay.hide()
         if 'record' in self.refs:
-            self.refs['record'].configure(text='Finish recording' if self.engine_state=='recording' else 'Working…' if active else 'Try in this window',
+            reconfigure(self.refs['record'],text='Finish recording' if self.engine_state=='recording' else 'Working…' if active else 'Try in this window',
                 state='normal' if not self.mic_testing and self.engine_state in ('ready','recording') else 'disabled')
         if 'record_cancel' in self.refs:
             if active:
                 self.refs['record_cancel'].configure(state='normal')
                 if not self.refs['record_cancel'].winfo_manager():self.refs['record_cancel'].pack(side='left',padx=(8,0))
             else:self.refs['record_cancel'].pack_forget()
-        if 'state_text' in self.refs: self.refs['state_text'].configure(text=self.status_message)
+        if 'state_text' in self.refs: reconfigure(self.refs['state_text'],text=self.status_message)
         if not active and 'wave' in self.refs: self.refs['wave'].set(0,False)
 
     def practice(self):

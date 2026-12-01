@@ -6,6 +6,19 @@
 - Exclude memory dumps and raw Windows trace/event reports from Git.
 - Publish the redacted kernel investigation: the original NVIDIA timeout is confirmed; its underlying trigger remains unresolved. CUDA decoding and Ctrl+Win behavior are unchanged.
 
+## Unreleased — responsiveness
+
+- Coalesce consecutive microphone-level and preview events per GUI poll; other events keep their exact order.
+- The recording meters redraw once per animation frame instead of on every level event as well, and recolor bars only on state or theme changes.
+- Skip CustomTkinter redraws when status, overlay, timer and tray text are unchanged. Share one font object per size and weight.
+- Paint finished transcripts before the encrypted history write; the write follows in the same idle pass and is flushed on quit.
+- Debounce dictation log search by 90 ms.
+- Queue the final audio chunk for decoding before closing the microphone stream, so the final decode overlaps the WASAPI shutdown.
+- Poll for previews every 5 ms while recording, and finish delivery on a 1 ms tick once a dictation has stopped. Idle polling is unchanged.
+- `stop_to_input_ms` now starts when capture begins to finish, before the microphone closes, so it includes the overlapped close. Compare releases with `end_to_end_finish_ms`, which is measured from the key release.
+- Reuse the decoder's non-speech suppression tokens instead of re-encoding them on every final and preview decode. Decoder output is identical.
+- Unchanged: recognition model, VAD, decoding parameters, segmentation, hold threshold, insertion verification and safety guards.
+
 ## 0.6.1
 
 - Isolate resident CUDA inference in a hidden owned interpreter so native failures cannot terminate microphone capture and shortcut handling.

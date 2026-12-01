@@ -116,7 +116,8 @@ class Dictation:
             if getattr(engine,'failed',False) and not self.gpu_error:
                 self.latch_gpu_fault(self.active,'The isolated CUDA process exited unexpectedly')
             try:
-                kind, session, chunk = self.jobs.get(timeout=.02)
+                # Poll previews faster only while recording; idle stays quiet.
+                kind, session, chunk = self.jobs.get(timeout=.005 if self.recording else .02)
             except queue.Empty:
                 try:session,epoch,samples=self.previews.get_nowait()
                 except queue.Empty:continue
@@ -170,17 +171,24 @@ class Dictation:
         preview=PreviewBuffer()
         def finish():
             nonlocal stream, session
+            # Queue the last captured chunk before closing the device, so the
+            # final GPU decode overlaps the WASAPI stream shutdown. "finish"
+            # stays after close: delivery must see any capture_warning.
+            if session is not None:
+                # Metrics start here: the final decode may now overlap the
+                # stream close, so stop_to_input_ms must include that time.
+                session.stop_started = time.perf_counter()
+                session.preview_epoch+=1
+                session.provisional=''
+                chunk = segmenter.flush()
+                if chunk is not None and not session.cancelled:
+                    self.enqueue("chunk", session, chunk)
             if stream is not None:
                 try:stream.close()
                 except Exception:
                     if session is not None:session.capture_warning='Microphone could not close cleanly. Captured speech was retained.'
                 stream = None
             if session is not None:
-                session.preview_epoch+=1
-                session.provisional=''
-                chunk = segmenter.flush()
-                if chunk is not None and not session.cancelled:
-                    self.enqueue("chunk", session, chunk)
                 session.stopped = time.perf_counter()
                 self.enqueue("finish", session)
                 session = None
@@ -326,7 +334,7 @@ class Dictation:
                        "capture_first_frame_ms": (session.first_audio-session.began)*1000 if session.first_audio else None,
                        "first_partial_ms": (session.first_partial-session.began)*1000 if session.first_partial else None,
                        "decode_ms": session.decode_ms,
-                       "stop_to_input_ms": (now-session.stopped)*1000,
+                       "stop_to_input_ms": (now-getattr(session,'stop_started',session.stopped))*1000,
                        "input_dispatch_ms": (now-start)*1000,
                        "provider": "CUDA / CTranslate2", "delivery_method": receipt.method}
             session.delivered = source.delivered = True
@@ -458,7 +466,9 @@ class Dictation:
                         print(value, flush=True)
                 if running:
                     self.tick_delivery()
-                    time.sleep(.001 if getattr(getattr(self,'gesture',None),'state','') in ('armed','held','finishing') else .005)
+                    # Keep 1 ms cadence while a dictation is being finished so
+                    # the "done" event is delivered without a 5 ms tick wait.
+                    time.sleep(.001 if any(item.stopped for item in self.sessions) or getattr(getattr(self,'gesture',None),'state','') in ('armed','held','finishing') else .005)
         except KeyboardInterrupt:
             return 0
         finally:

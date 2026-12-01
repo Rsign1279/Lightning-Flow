@@ -78,7 +78,32 @@ def keycaps(parent,shortcut):
 def color(pair):
     return pair[1 if ctk.get_appearance_mode()=='Dark' else 0] if isinstance(pair,tuple) else pair
 
-def font(size=14,bold=False): return ctk.CTkFont(family='Segoe UI Variable',size=size,weight='bold' if bold else 'normal')
+_fonts={}
+_font_root=None
+
+def font(size=14,bold=False):
+    """Share one CTkFont per size/weight. Each page previously created a new
+    Tk named font for every label, which slowed page construction. Fonts
+    belong to a Tk interpreter, so the cache resets when the root changes."""
+    global _font_root
+    root=tk._default_root
+    if root is not _font_root:
+        _fonts.clear();_font_root=root
+    key=(size,bool(bold))
+    if key not in _fonts:
+        _fonts[key]=ctk.CTkFont(family='Segoe UI Variable',size=size,weight='bold' if bold else 'normal')
+    return _fonts[key]
+
+_MISSING=object()
+
+def reconfigure(widget,**options):
+    """Configure only values that changed. CustomTkinter redraws its canvas on
+    every configure call, even when the value is identical."""
+    cache=widget.__dict__.setdefault('_lf_options',{})
+    changed={name:value for name,value in options.items() if cache.get(name,_MISSING)!=value}
+    if changed:
+        widget.configure(**changed);cache.update(changed)
+    return bool(changed)
 
 def label(parent,text,size=14,bold=False,muted=False,**kwargs):
     result=ctk.CTkLabel(parent,text=text,font=font(size,bold),text_color=MUTED if muted else TEXT,anchor='w',**kwargs)
@@ -148,6 +173,7 @@ class Waveform(tk.Canvas):
         self.processing=False
         self.barcolor=None
         self.items=[]
+        self.fill=None
         self.job=None
         self.last=time.perf_counter()
         self.sample_at=0.
@@ -163,8 +189,12 @@ class Waveform(tk.Canvas):
         if not active: self.target=0
         if not active: self.level=0
         if not self.motion: self.level=self.target
-        self.draw()
+        # Level events arrive about every 18 ms while the animation loop
+        # already redraws every 16 ms. Draw immediately only when no frame is
+        # pending, so the first sample is instant and later ones coalesce.
+        pending=self.job is not None
         self._schedule()
+        if not pending: self.draw()
 
     def set_processing(self,value):
         self.processing=value
@@ -197,7 +227,12 @@ class Waveform(tk.Canvas):
         bars=max(10,min(48,width//8))
         while len(self.items)>bars: self.delete(self.items.pop())
         while len(self.items)<bars:
-            self.items.append(self.create_line(0,0,0,0,width=3,capstyle='round'))
+            self.items.append(self.create_line(0,0,0,0,width=3,capstyle='round'));self.fill=None
+        fill=self.barcolor or color(ACCENT if self.active or self.processing else BORDER)
+        if fill!=self.fill:
+            # Recolor only on state/theme changes, not for every bar every frame.
+            for item in self.items: self.itemconfigure(item,fill=fill)
+            self.fill=fill
         gap=width/bars
         for index,item in enumerate(self.items):
             amplitude=.22+.78*abs(math.sin(index*.67+self.phase))
@@ -206,7 +241,6 @@ class Waveform(tk.Canvas):
                 span=3+(height*.48)*max(0,math.sin(index*.26-self.phase*1.8))**3 if self.motion else 5
             x=index*gap+gap/2
             self.coords(item,x,height/2-span/2,x,height/2+span/2)
-            self.itemconfigure(item,fill=self.barcolor or color(ACCENT if self.active or self.processing else BORDER))
 
 
 def animations_enabled():
@@ -252,10 +286,10 @@ class RecordingOverlay(ctk.CTkToplevel):
     def show_state(self,state,shortcut):
         from .windows import nonactivating
         self.kind=state
-        self.heading.configure(text={'starting':'Getting ready','recording':'Recording locked' if self.gesture=='locked' else 'Listening',
+        reconfigure(self.heading,text={'starting':'Getting ready','recording':'Recording locked' if self.gesture=='locked' else 'Listening',
                                      'paused':'Keep recording?', 'processing':'Transcribing',
                                      'enhancing':'Cleaning up locally'}.get(state,state.title()))
-        self.hint.configure(text='Press shortcut to finish' if self.gesture=='locked' and state=='recording' else
+        reconfigure(self.hint,text='Press shortcut to finish' if self.gesture=='locked' and state=='recording' else
                             'Tap again to lock' if state=='paused' else 'Release to finish' if state in ('starting','recording') else 'Processing on your GPU')
         self.wave.set_processing(state in ('processing','enhancing','starting'))
         if state not in ('recording','starting'): self.wave.set(0,False)
