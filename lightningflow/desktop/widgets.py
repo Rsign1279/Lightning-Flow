@@ -148,6 +148,7 @@ class Waveform(tk.Canvas):
         self.processing=False
         self.barcolor=None
         self.items=[]
+        self.fill=None
         self.job=None
         self.last=time.perf_counter()
         self.sample_at=0.
@@ -163,7 +164,9 @@ class Waveform(tk.Canvas):
         if not active: self.target=0
         if not active: self.level=0
         if not self.motion: self.level=self.target
-        self.draw()
+        # While the frame loop runs, its next frame (<=16 ms) paints this
+        # sample. Drawing here too doubled canvas work at the 50 Hz meter rate.
+        if self.job is None: self.draw()
         self._schedule()
 
     def set_processing(self,value):
@@ -175,9 +178,9 @@ class Waveform(tk.Canvas):
             self.after_cancel(self.job)
             self.job=None
 
-    def _schedule(self):
+    def _schedule(self,delay=16):
         if self.job is None and self.motion and (self.active or self.processing or self.level>.002):
-            self.job=self.after(16,self._frame)
+            self.job=self.after(delay,self._frame)
 
     def _frame(self):
         self.job=None
@@ -189,15 +192,20 @@ class Waveform(tk.Canvas):
         self.phase+=dt*9
         if self.winfo_viewable():
             self.draw()
-            self._schedule()
+            # Subtract this frame's own work so the cadence stays near 16 ms
+            # instead of drifting to 16 ms + draw time.
+            spent=int((time.perf_counter()-now)*1000)
+            self._schedule(max(1,16-spent))
 
     def draw(self):
-        width=max(50,self.winfo_width() if self.winfo_width()>1 else int(self['width']))
-        height=max(10,self.winfo_height() if self.winfo_height()>1 else int(self['height']))
+        measured_width,measured_height=self.winfo_width(),self.winfo_height()
+        width=max(50,measured_width if measured_width>1 else int(self['width']))
+        height=max(10,measured_height if measured_height>1 else int(self['height']))
         bars=max(10,min(48,width//8))
         while len(self.items)>bars: self.delete(self.items.pop())
+        created=False
         while len(self.items)<bars:
-            self.items.append(self.create_line(0,0,0,0,width=3,capstyle='round'))
+            self.items.append(self.create_line(0,0,0,0,width=3,capstyle='round'));created=True
         gap=width/bars
         for index,item in enumerate(self.items):
             amplitude=.22+.78*abs(math.sin(index*.67+self.phase))
@@ -206,7 +214,11 @@ class Waveform(tk.Canvas):
                 span=3+(height*.48)*max(0,math.sin(index*.26-self.phase*1.8))**3 if self.motion else 5
             x=index*gap+gap/2
             self.coords(item,x,height/2-span/2,x,height/2+span/2)
-            self.itemconfigure(item,fill=self.barcolor or color(ACCENT if self.active or self.processing else BORDER))
+        # One colour lookup per frame; recolour bars only when it changes.
+        fill=self.barcolor or color(ACCENT if self.active or self.processing else BORDER)
+        if created or fill!=self.fill:
+            for item in self.items:self.itemconfigure(item,fill=fill)
+            self.fill=fill
 
 
 def animations_enabled():

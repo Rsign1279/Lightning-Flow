@@ -277,6 +277,23 @@ class DesktopApp(ctk.CTk):
                 if action=='show': self.show_window()
                 elif action=='quit': self.quit_app()
             if self.closing: return
+        self._level_pending=False
+        try:self._drain_events()
+        finally:
+            if self._level_pending and not self.closing:
+                self._level_pending=False
+                self.paint_level()
+
+    def paint_level(self):
+        recording=self.engine_state in ('starting','recording')
+        if 'wave' in self.refs: self.refs['wave'].set(self.level,recording)
+        if 'timer' in self.refs:
+            text=f'{int(self.seconds)//60:02d}:{int(self.seconds)%60:02d}'
+            # The meter runs at ~50 Hz; the clock text changes once a second.
+            if self.refs['timer'].cget('text')!=text:self.refs['timer'].configure(text=text)
+        self.overlay.wave.set(self.level,recording)
+
+    def _drain_events(self):
         for _ in range(80):
             try: event=self.events.get_nowait()
             except queue.Empty: break
@@ -340,11 +357,10 @@ class DesktopApp(ctk.CTk):
                 elif self.page=='performance' and self.state()!='withdrawn':self.navigate(self.page)
                 if event.get('error'): self.toast('Transcript kept: '+event['error'])
             elif kind=='level':
+                # Several meter samples can arrive in one poll. Only the
+                # newest is painted, once, after this batch (see below).
                 self.level=event.get('level',0); self.seconds=event.get('seconds',0)
-                recording=self.engine_state in ('starting','recording')
-                if 'wave' in self.refs: self.refs['wave'].set(self.level,recording)
-                if 'timer' in self.refs: self.refs['timer'].configure(text=f'{int(self.seconds)//60:02d}:{int(self.seconds)%60:02d}')
-                self.overlay.wave.set(self.level,recording)
+                self._level_pending=True
             elif kind=='devices':
                 self.device_rows=event['devices']
                 if self.page=='microphone': self.navigate('microphone')

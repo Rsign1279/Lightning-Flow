@@ -120,8 +120,14 @@ class Tray:
         return user.CallWindowProcW(self.previous,window,message,wp,lp) if self.previous else 0
 
     def update(self,text):
-        self.data.tip=('LightningFlow · '+text)[:127]
-        shell.Shell_NotifyIconW(1,C.byref(self.data))
+        tip=('LightningFlow · '+text)[:127]
+        # Every engine status refreshes this; a cross-process shell call is
+        # only needed when the visible tooltip actually changes.
+        if tip==getattr(self,'_tip',None):return
+        self.data.tip=tip
+        # Remember the tip only once the shell accepted it, so a failed update
+        # (e.g. during an Explorer restart) is retried on the next status.
+        self._tip=tip if shell.Shell_NotifyIconW(1,C.byref(self.data)) else None
 
     def close(self):
         if self.available: shell.Shell_NotifyIconW(2,C.byref(self.data))
